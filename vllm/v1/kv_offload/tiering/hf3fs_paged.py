@@ -15,6 +15,7 @@ from vllm.v1.kv_offload.tiering.fs.manager import FileSystemTierManager, _JobRec
 
 _undrained = []
 logger = logging.getLogger(__name__)
+_DIRECT_DRAIN_TIMEOUT_SECONDS = 10.0
 
 
 class _UncertainDirectIO(OSError):
@@ -49,11 +50,10 @@ def _drain_direct_io(ring, direct, count, event, observed=()):
                 errors = 0
             except Exception:
                 errors += 1
-                if errors >= 3:
+                if errors == 3:
                     logger.exception(
                         "3FS I/O cannot be drained; keeping CPU chunks quarantined"
                     )
-                    return
                 time.sleep(0.1)
         event.set()
         _undrained.remove(retained)
@@ -381,9 +381,23 @@ class HF3FSPagedExperimentalTier(FileSystemTierManager):
                 result.deferred_release = event
         return results
 
+    def drain_jobs(self):
+        """Prevent a cache reset while direct I/O may access primary chunks."""
+        super().drain_jobs()
+        if self._direct is None:
+            return
+        deadline = time.monotonic() + _DIRECT_DRAIN_TIMEOUT_SECONDS
+        for entry in list(_undrained):
+            if len(entry) != 3 or entry[1] is not self._direct:
+                continue
+            remaining = max(0.0, deadline - time.monotonic())
+            if not entry[2].wait(remaining):
+                raise RuntimeError("cannot reset cache while 3FS direct I/O is pending")
+
     def shutdown(self):
         from hf3fs_fuse.io import deregister_fd
 
+        self.drain_jobs()
         super().shutdown()
         if self._direct is not None and not any(
             len(entry) == 3 and entry[1] is self._direct for entry in _undrained

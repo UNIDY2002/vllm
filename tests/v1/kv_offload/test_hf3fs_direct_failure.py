@@ -249,6 +249,7 @@ def test_malformed_direct_completion_defers_release():
 
 def test_unrecoverable_drain_keeps_chunks_quarantined():
     attempts_done = threading.Event()
+    can_complete = threading.Event()
 
     class Ring:
         def __init__(self):
@@ -256,15 +257,45 @@ def test_unrecoverable_drain_keeps_chunks_quarantined():
 
         def submit(self):
             self.attempts += 1
+            if can_complete.is_set():
+                return self
             if self.attempts == 3:
                 attempts_done.set()
             raise OSError("persistent I/O failure")
+
+        def wait(self, **kwargs):
+            return [types.SimpleNamespace(userdata=0)]
 
     event, ring, direct = threading.Event(), Ring(), object()
     paged._drain_direct_io(ring, direct, 1, event)
     assert attempts_done.wait(2)
     assert not event.is_set()
     assert any(entry[0] is ring for entry in _undrained)
+    can_complete.set()
+    assert event.wait(2)
+
+
+def test_drain_rejects_reset_until_direct_io_is_quiescent():
+    event, direct = threading.Event(), object()
+    entry = (object(), direct, event)
+    manager = HF3FSPagedExperimentalTier.__new__(HF3FSPagedExperimentalTier)
+    manager._direct = direct
+    _undrained.append(entry)
+    try:
+        with (
+            mock.patch.object(FileSystemTierManager, "drain_jobs"),
+            mock.patch.object(paged, "_DIRECT_DRAIN_TIMEOUT_SECONDS", 0),
+        ):
+            try:
+                manager.drain_jobs()
+            except RuntimeError as exc:
+                assert "direct I/O is pending" in str(exc)
+            else:
+                raise AssertionError("reset proceeded while direct I/O was pending")
+            event.set()
+            manager.drain_jobs()
+    finally:
+        _undrained.remove(entry)
 
 
 if __name__ == "__main__":
