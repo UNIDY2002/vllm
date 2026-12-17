@@ -266,7 +266,7 @@ class HF3FSPagedExperimentalTier(FileSystemTierManager):
         paged_size_bytes=16 * 1024**3,
         **kwargs,
     ):
-        from hf3fs_fuse.io import extract_mount_point, register_fd
+        from hf3fs_fuse.io import deregister_fd, extract_mount_point, register_fd
 
         super().__init__(offloading_spec, parent_ctx, tier_type, root_dir, **kwargs)
         self._index_lock = threading.Lock()
@@ -276,15 +276,38 @@ class HF3FSPagedExperimentalTier(FileSystemTierManager):
         self._next_page = 0
         self._max_pages = paged_size_bytes // self._block_size
         self._data_path = os.path.join(root_dir, f"paged-{uuid.uuid4().hex}.bin")
-        self._fd = os.open(self._data_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-        os.ftruncate(self._fd, paged_size_bytes)
-        register_fd(self._fd)
-        self._mount = extract_mount_point(self._data_path)
+        self._fd = None
         self._direct = None
-        if os.environ.get("VLLM_HF3FS_DIRECT_PRIMARY") == "1":
-            self._direct = _DirectPrimary(
-                offloading_spec._scheduler_mmap, self._primary_kv_view, self._mount
+        registered = False
+        try:
+            self._fd = os.open(
+                self._data_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
             )
+            os.ftruncate(self._fd, paged_size_bytes)
+            register_fd(self._fd)
+            registered = True
+            self._mount = extract_mount_point(self._data_path)
+            if os.environ.get("VLLM_HF3FS_DIRECT_PRIMARY") == "1":
+                self._direct = _DirectPrimary(
+                    offloading_spec._scheduler_mmap, self._primary_kv_view, self._mount
+                )
+        except Exception:
+            if registered:
+                try:
+                    deregister_fd(self._fd)
+                except Exception:
+                    logger.exception("Failed to deregister 3FS page file")
+            if self._fd is not None:
+                try:
+                    os.close(self._fd)
+                    os.unlink(self._data_path)
+                except OSError:
+                    logger.exception("Failed to clean up 3FS page file")
+            try:
+                super().shutdown()
+            except Exception:
+                logger.exception("Failed to shut down 3FS tier after initialization")
+            raise
 
     def lookup(self, key, req_context):
         with self._index_lock:
@@ -403,5 +426,7 @@ class HF3FSPagedExperimentalTier(FileSystemTierManager):
             len(entry) == 3 and entry[1] is self._direct for entry in _undrained
         ):
             self._direct.close()
-        deregister_fd(self._fd)
-        os.close(self._fd)
+        if self._fd is not None:
+            deregister_fd(self._fd)
+            os.close(self._fd)
+            self._fd = None

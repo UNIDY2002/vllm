@@ -2,12 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Failure handling for the HF3FS metadata-backed secondary tier."""
 
+import hashlib
+import os
+import sys
 import threading
+import types
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 
+from vllm.v1.kv_offload.tiering.fs.manager import FileSystemTierManager
 from vllm.v1.kv_offload.tiering.hf3fs_metadata_paged import HF3FSMetadataPagedTier
 from vllm.v1.kv_offload.tiering.hf3fs_paged import _UncertainStagedIO
 
@@ -22,6 +27,72 @@ def test_metadata_tier_rejects_multi_worker_configuration(
     spec = SimpleNamespace(config=SimpleNamespace(parallel=parallel))
     with pytest.raises(ValueError, match="requires a single worker"):
         HF3FSMetadataPagedTier(spec, None, "hf3fs", "/unused")
+
+
+def test_metadata_initialization_failure_cleans_up_parent_resources(tmp_path):
+    def init_base(manager, *args, **kwargs):
+        manager._block_size = 8
+        manager.file_mapper = SimpleNamespace(base_path="model")
+        manager._lookup_manager = Mock()
+
+    io = types.ModuleType("hf3fs_fuse.io")
+    io.__dict__["register_fd"] = Mock()
+    io.__dict__["deregister_fd"] = Mock()
+    io.__dict__["extract_mount_point"] = Mock(return_value="/test")
+    package = types.ModuleType("hf3fs_fuse")
+    package.__dict__["io"] = io
+    parallel = SimpleNamespace(world_size=1, data_parallel_size=1, rank=0)
+    spec = SimpleNamespace(config=SimpleNamespace(parallel=parallel))
+    client = Mock()
+    client.initialize.side_effect = RuntimeError("metadata unavailable")
+    with (
+        patch.dict(sys.modules, {"hf3fs_fuse": package, "hf3fs_fuse.io": io}),
+        patch.object(FileSystemTierManager, "__init__", init_base),
+        patch.object(FileSystemTierManager, "shutdown") as shutdown,
+        patch("vllm.v1.kv_offload.tiering.hf3fs_metadata_paged._MetadataLookup"),
+        patch(
+            "vllm.v1.kv_offload.tiering.hf3fs_metadata_paged.Hf3fsGlobalMetadataClient",
+            return_value=client,
+        ),
+        pytest.raises(RuntimeError, match="metadata unavailable"),
+    ):
+        HF3FSMetadataPagedTier(spec, None, "hf3fs", str(tmp_path), paged_size_bytes=16)
+    assert list(tmp_path.iterdir()) == []
+    shutdown.assert_called_once()
+    assert io.register_fd.call_count == io.deregister_fd.call_count == 1
+
+
+def test_incompatible_existing_page_file_is_preserved(tmp_path):
+    def init_base(manager, *args, **kwargs):
+        manager._block_size = 8
+        manager.file_mapper = SimpleNamespace(base_path="model")
+        manager._lookup_manager = Mock()
+
+    io = types.ModuleType("hf3fs_fuse.io")
+    io.__dict__["register_fd"] = Mock()
+    io.__dict__["deregister_fd"] = Mock()
+    io.__dict__["extract_mount_point"] = Mock(return_value="/test")
+    package = types.ModuleType("hf3fs_fuse")
+    package.__dict__["io"] = io
+    parallel = SimpleNamespace(world_size=1, data_parallel_size=1, rank=0)
+    spec = SimpleNamespace(config=SimpleNamespace(parallel=parallel))
+    root_id = hashlib.sha256(os.path.abspath(tmp_path).encode()).hexdigest()[:16]
+    existing = tmp_path / f"model-{root_id}-rank-0.bin"
+    existing.write_bytes(b"keep")
+    with (
+        patch.dict(sys.modules, {"hf3fs_fuse": package, "hf3fs_fuse.io": io}),
+        patch.object(FileSystemTierManager, "__init__", init_base),
+        patch.object(FileSystemTierManager, "shutdown") as shutdown,
+        patch("vllm.v1.kv_offload.tiering.hf3fs_metadata_paged._MetadataLookup"),
+        patch(
+            "vllm.v1.kv_offload.tiering.hf3fs_metadata_paged.Hf3fsGlobalMetadataClient"
+        ),
+        pytest.raises(ValueError, match="incompatible capacity"),
+    ):
+        HF3FSMetadataPagedTier(spec, None, "hf3fs", str(tmp_path), paged_size_bytes=16)
+    assert existing.read_bytes() == b"keep"
+    assert list(tmp_path.iterdir()) == [existing]
+    shutdown.assert_called_once()
 
 
 @pytest.mark.parametrize(

@@ -298,6 +298,33 @@ def test_drain_rejects_reset_until_direct_io_is_quiescent():
         _undrained.remove(entry)
 
 
+def test_constructor_failure_releases_page_file_and_worker_pool(tmp_path):
+    def init_base(manager, *args, **kwargs):
+        manager._block_size = 8
+
+    io = types.ModuleType("hf3fs_fuse.io")
+    io.__dict__["register_fd"] = mock.Mock()
+    io.__dict__["deregister_fd"] = mock.Mock()
+    io.__dict__["extract_mount_point"] = mock.Mock(side_effect=OSError("mount failed"))
+    package = types.ModuleType("hf3fs_fuse")
+    package.__dict__["io"] = io
+    with (
+        mock.patch.dict(sys.modules, {"hf3fs_fuse": package, "hf3fs_fuse.io": io}),
+        mock.patch.object(FileSystemTierManager, "__init__", init_base),
+        mock.patch.object(FileSystemTierManager, "shutdown") as shutdown,
+    ):
+        try:
+            HF3FSPagedExperimentalTier(None, None, "hf3fs", str(tmp_path), 16)
+        except OSError as exc:
+            assert "mount failed" in str(exc)
+        else:
+            raise AssertionError("constructor failure was not propagated")
+    assert list(tmp_path.iterdir()) == []
+    io.register_fd.assert_called_once()
+    io.deregister_fd.assert_called_once_with(io.register_fd.call_args.args[0])
+    shutdown.assert_called_once()
+
+
 if __name__ == "__main__":
     test_partial_submission_defers_primary_chunk_release()
     test_observed_completions_release_quarantined_chunks()

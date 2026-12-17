@@ -20,7 +20,7 @@ from vllm.v1.kv_offload.base import (
     get_offload_block_hash,
     get_offload_group_idx,
 )
-from vllm.v1.kv_offload.tiering.fs.manager import _JobRecord
+from vllm.v1.kv_offload.tiering.fs.manager import FileSystemTierManager, _JobRecord
 from vllm.v1.kv_offload.tiering.hf3fs_paged import (
     HF3FSPagedExperimentalTier,
     _paged_transfer,
@@ -61,38 +61,77 @@ class HF3FSMetadataPagedTier(HF3FSPagedExperimentalTier):
         from hf3fs_fuse.io import deregister_fd, extract_mount_point, register_fd
 
         super().__init__(offloading_spec, parent_ctx, tier_type, root_dir, **kwargs)
-        deregister_fd(self._fd)
-        os.close(self._fd)
-        os.unlink(self._data_path)
-        self._rank = offloading_spec.config.parallel.rank
-        root_id = hashlib.sha256(os.path.abspath(root_dir).encode()).hexdigest()[:16]
-        self._namespace = f"{os.path.basename(self.file_mapper.base_path)}-{root_id}"
-        self._metadata_url = metadata_url
-        self._thread_clients = threading.local()
-        self._writer_lock = threading.Lock()
-        self._lookup_manager.shutdown()
-        self._lookup_manager = _MetadataLookup(
-            metadata_url, tier_type, self._encode_key
-        )
-        client = Hf3fsGlobalMetadataClient(metadata_url)
-        client.initialize(self._rank, self._max_pages, role="worker")
-        self._data_path = os.path.join(
-            root_dir, f"{self._namespace}-rank-{self._rank}.bin"
-        )
+        registered = True
+        created = True  # The parent's temporary file is unique to this client.
         try:
-            self._fd = os.open(
-                self._data_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
+            assert self._fd is not None
+            deregister_fd(self._fd)
+            registered = False
+            os.close(self._fd)
+            self._fd = None
+            os.unlink(self._data_path)
+            created = False
+            self._rank = offloading_spec.config.parallel.rank
+            root_id = hashlib.sha256(os.path.abspath(root_dir).encode()).hexdigest()[
+                :16
+            ]
+            self._namespace = (
+                f"{os.path.basename(self.file_mapper.base_path)}-{root_id}"
             )
-            os.ftruncate(self._fd, self._max_pages * self._block_size)
-        except FileExistsError:
-            self._fd = os.open(self._data_path, os.O_RDWR)
-            if os.fstat(self._fd).st_size != self._max_pages * self._block_size:
-                os.close(self._fd)
-                raise ValueError(
-                    "shared 3FS page file has incompatible capacity"
-                ) from None
-        register_fd(self._fd)
-        self._mount = extract_mount_point(self._data_path)
+            self._metadata_url = metadata_url
+            self._thread_clients = threading.local()
+            self._writer_lock = threading.Lock()
+            self._lookup_manager.shutdown()
+            self._lookup_manager = _MetadataLookup(
+                metadata_url, tier_type, self._encode_key
+            )
+            client = Hf3fsGlobalMetadataClient(metadata_url)
+            client.initialize(self._rank, self._max_pages, role="worker")
+            self._data_path = os.path.join(
+                root_dir, f"{self._namespace}-rank-{self._rank}.bin"
+            )
+            try:
+                self._fd = os.open(
+                    self._data_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
+                )
+                created = True
+                os.ftruncate(self._fd, self._max_pages * self._block_size)
+            except FileExistsError:
+                self._fd = os.open(self._data_path, os.O_RDWR)
+                if os.fstat(self._fd).st_size != self._max_pages * self._block_size:
+                    raise ValueError(
+                        "shared 3FS page file has incompatible capacity"
+                    ) from None
+            register_fd(self._fd)
+            registered = True
+            self._mount = extract_mount_point(self._data_path)
+        except Exception:
+            if registered:
+                try:
+                    deregister_fd(self._fd)
+                except Exception:
+                    logger.exception("Failed to deregister 3FS page file")
+            if self._fd is not None:
+                try:
+                    os.close(self._fd)
+                except OSError:
+                    logger.exception("Failed to close 3FS page file")
+                self._fd = None
+            if created:
+                try:
+                    os.unlink(self._data_path)
+                except OSError:
+                    logger.exception("Failed to remove incomplete 3FS page file")
+            if self._direct is not None:
+                try:
+                    self._direct.close()
+                except Exception:
+                    logger.exception("Failed to release 3FS primary registration")
+            try:
+                FileSystemTierManager.shutdown(self)
+            except Exception:
+                logger.exception("Failed to shut down 3FS tier after initialization")
+            raise
 
     def _encode_key(self, key):
         group = get_offload_group_idx(key)
